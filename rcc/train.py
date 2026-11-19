@@ -38,23 +38,30 @@ def make_heads():
     }
 
 
-def train_and_predict(X, y, tr, te):
+def predict_probabilities(X, y, tr, te):
+    """Fit on tr only; return image, RNA and fusion probabilities for te."""
     cv = StratifiedKFold(5, shuffle=True, random_state=C.SEED)
-    oof, test_prob, preds = [], [], {}
+    oof, test_prob, probabilities = [], [], {}
     for name, head in make_heads().items():
         oof.append(
             cross_val_predict(head, X[name][tr], y[tr], cv=cv, method="predict_proba")
         )
         head.fit(X[name][tr], y[tr])
         test_prob.append(head.predict_proba(X[name][te]))
-        preds[name] = test_prob[-1].argmax(axis=1)
+        probabilities[name] = test_prob[-1]
     fusion = LogisticRegression(max_iter=2000, class_weight="balanced")
     fusion.fit(np.hstack(oof), y[tr])
-    preds["fusion"] = fusion.predict(np.hstack(test_prob))
-    return preds
+    probabilities["fusion"] = fusion.predict_proba(np.hstack(test_prob))
+    return probabilities
 
 
-#### FIXME protoype eval function
+def train_and_predict(X, y, tr, te):
+    return {
+        name: prob.argmax(axis=1)
+        for name, prob in predict_probabilities(X, y, tr, te).items()
+    }
+
+
 def evaluate(preds, y_true):
     rows = []
     for name, pred in preds.items():
@@ -63,7 +70,6 @@ def evaluate(preds, y_true):
     return pd.DataFrame(rows).round(3)
 
 
-#### FIXME prototype outputs
 def save_outputs(table, n_test):
     OUT.mkdir(exist_ok=True)
     table.to_csv(OUT / "results.csv", index=False)

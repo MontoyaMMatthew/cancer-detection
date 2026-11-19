@@ -1,148 +1,364 @@
-# Capstone AI Architecture — RCC Subtype Classifier
+# RCC Subtype Classifier and Patent Informed Review
 
 **Name / JHU ID:** Matthew M. Montoya / mmonto16  
-**Project title / track:** Multimodal H&E + RNA classification of renal cell carcinoma subtypes / Cancer Detection
+**Project:** Multimodal H&E + RNA classification of renal cell carcinoma subtypes / Cancer Detection
 
-All results in this submission come from real TCGA data. No synthetic or demo data is used anywhere in the pipeline.
+## Purpose
 
-## Purpose and research foundation
+The classifier predicts clear cell, papillary, or chromophobe RCC from diagnostic H&E slide embeddings and tumor RNA expression. Reviewed subtype labels come from Ricketts et al.[1] This is retrospective classification of established tumors, not cancer screening.
 
-**Question.** Does combining diagnostic H&E histopathology with tumor RNA expression improve patient-level classification of clear cell, papillary and chromophobe renal cell carcinoma (RCC) over either modality alone?
+The patent-informed branch tests whether image-RNA disagreement or fusion uncertainty can identify predictions to refer for review. It applies score thresholds and measures error rate among accepted patients. It adapts the review decision in granted patent US12573033B2, claim 1;[2] it does not reproduce the patent's learned certainty estimator. Referred cases remain unresolved, not automatically corrected.
 
-The three subtypes differ in both tissue morphology and molecular programs, and the Pan-kidney TCGA study by Ricketts et al.<sup>1</sup> provides pathology-reviewed subtype labels for the same patients. The design follows the late-fusion pattern described in the review by Lipkova et al.<sup>3</sup>: train one classifier per modality, then combine their predicted probabilities. The image side uses frozen slide embeddings from the TITAN pathology foundation model<sup>2</sup> instead of training an image model. Improvement from fusion is a hypothesis to test, not an assumed outcome. This is retrospective classification of established tumors; it is not screening and makes no clinical-readiness claim.
+All submitted results use real TCGA data. No synthetic or demo data enters the pipeline.
 
-## Data
+## Data and access
 
 | Input | Source | Access |
 | --- | --- | --- |
-| Slide embeddings | [MahmoodLab/TITAN](https://huggingface.co/MahmoodLab/TITAN) on Hugging Face, file `TCGA_TITAN_features.pkl` (one 768-d vector per TCGA slide) | **Gated: request access (steps below)** |
-| RNA expression | [GDC](https://portal.gdc.cancer.gov/) projects TCGA-KIRC, TCGA-KIRP, TCGA-KICH; STAR-Counts gene expression files, Data Release 46.0 | Open access; no account or request needed |
-| Labels | Ricketts et al. 2018,<sup>1</sup> Table S1, column `PanKidney Pathology` | Included: `data/raw/labels/mmc2.xlsx` |
+| Slide embeddings | [MahmoodLab/TITAN](https://huggingface.co/MahmoodLab/TITAN), `TCGA_TITAN_features.pkl`<sup>3</sup> | Gated; approval required |
+| RNA expression | [GDC](https://portal.gdc.cancer.gov/), TCGA-KIRC/KIRP/KICH, STAR-Counts, release 46.0<sup>4</sup> | Open access |
+| Reviewed labels | Ricketts et al., Table S1, `PanKidney Pathology` | Included in `data/raw/labels/mmc2.xlsx` |
 
-- **Observation unit:** one patient's primary renal tumor. A patient's diagnostic slides are averaged into one image vector, and one primary-tumor RNA file is selected per patient by a fixed rule.
-- **Inputs (X):** 768-d mean TITAN embedding; log2(TPM + 1) for 19,962 protein-coding genes.
-- **Reference labels (y):** reviewed histologic subtype mapped to three classes. GDC project codes are never used as labels or features.
-- **Cohort:** 800 of 941 candidate patients have a label, an embedding and RNA: 464 clear cell, 255 papillary, 81 chromophobe. The 141 exclusions are all for a missing label, image or RNA file, and each is logged by the pipeline.
-- **Limitations:** single retrospective cohort (TCGA) with no external test set; class imbalance (chromophobe is 10%); a patient match does not guarantee the slide and RNA came from the same tissue section; site and batch effects are not yet audited; the reference label itself comes from pathology review of the same slides.
+One row represents one patient's primary tumor. Diagnostic TITAN slide embeddings are averaged into a 768-dimensional vector; one RNA file is selected per patient by a fixed rule. RNA features are log2(TPM + 1) for 19,962 protein-coding genes. The complete cohort contains 800 patients: 464 clear cell, 255 papillary, and 81 chromophobe. The pipeline logs exclusions from 941 candidates.
 
-### What is and is not in this ZIP
+For TITAN access:
 
-Included so the cohort can be rebuilt exactly: `data/manifests/` (the GDC file chosen for each patient, with md5 checksums, and the GDC release) and Table S1. Not included: the RNA files (3.8 GB), and the TITAN features and anything derived from them, because TITAN is licensed CC-BY-NC-ND 4.0 and may not be redistributed. `main.py` downloads both.
+1. Sign in to Hugging Face with an institutional email address and request access on the model page.
+2. Accept the model terms and wait for approval.
+3. Create a read token and run `hf auth login`.
 
-### Requesting TITAN access (one time)
+The repository includes GDC manifests with selected file IDs and checksums, and the Ricketts label spreadsheet. RNA downloads and TITAN features/derived arrays are excluded. TITAN is licensed CC-BY-NC-ND 4.0 and may not be redistributed.
 
-The TCGA files from GDC need no request. Only the TITAN features are gated:
-
-1. Create or sign in to a [Hugging Face](https://huggingface.co/join) account whose primary email is institutional (e.g. `@jhu.edu`). Requests from Gmail addresses are denied.
-2. Open the [TITAN model page](https://huggingface.co/MahmoodLab/TITAN), fill in the access form and accept the terms. Wait for the approval email.
-3. Create a read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
-4. After installing the requirements (next section), run `hf auth login` and paste the token.
-
-## Flowchart to code
-
-![Annotated flowchart](flowchart.png)
-
-`download → cohort → split → train → predict → evaluate`
-
-| Flowchart node | File · function | Receives → returns |
-| --- | --- | --- |
-| Download inputs | `rcc/data/download.py` · `fetch_titan()`, `fetch_rna()`, `fetch_labels()` | manifest of GDC file IDs → files under `data/raw/` |
-| Load and preprocess | `rcc/data/download.py` · `load_titan()`, `pool_titan()`, `load_rna()`, `map_labels()` | raw files → per-patient image matrix, log2 TPM matrix, label table |
-| Cohort assembly | `rcc/data/cohort.py` · `build_cohort()` | the three tables → aligned `cohort.parquet`, `X_img.npy`, `X_rna.npy` in `data/processed/` |
-| Patient-level split | `rcc/train.py` · `run()` | labels → stratified 80/20 train and test indices (seed 42) |
-| Train and predict | `rcc/train.py` · `make_heads()`, `train_and_predict()` | training features and labels, test features only → test predictions for image, RNA and fusion |
-| Evaluate and save | `rcc/train.py` · `evaluate()`, `save_outputs()` | predictions and test labels → `outputs/results.csv`, `outputs/results.png` |
-| Settings | `rcc/config.py` | seed, paths, class map |
-
-`main.py` connects these stages. Scaling and PCA sit inside scikit-learn pipelines, so they are fit on training folds only; the fusion model is trained on out-of-fold probabilities and sees the test set once.
-
-## Setup and run
-
-Python **3.14** (the pinned versions in `requirements.txt` are the ones that produced the saved results).
+#### macOS setup and execution
 
 ```bash
-python3 -m pip install -r requirements.txt
-hf auth login        # once, after TITAN access is approved
-python3 main.py
+cd cancer-detection
+python3.14 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python -m pip check
+./.venv/bin/hf auth login
+./.venv/bin/python main.py
 ```
 
-`main.py` runs everything from input to output:
+After setup, run the following from the project root:
 
-1. Downloads the TITAN features (37 MB) and the 889 RNA files listed in `data/manifests/rna_selected.csv` (3.8 GB) into `data/raw/`. Downloads are checksum-verified and resumable: if interrupted, run `python3 main.py` again.
-2. Builds the cohort in `data/processed/`.
-3. Splits, trains the image, RNA and fusion classifiers, evaluates on the held-out patients, and saves the table and the graph.
+```bash
+./.venv/bin/python main.py
+```
 
-On later runs steps 1 and 2 are skipped and only step 3 runs (under a minute).
+#### Windows setup and execution in PowerShell
 
-## How Primary Research, Challenging Evidence, and Capstone Guidance Informed the Implementation
+```powershell
+Set-Location .\cancer-detection
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\hf.exe auth login
+.\.venv\Scripts\python.exe main.py
+```
 
-| Source | Finding or suggestion | Decision and reason | File · function | How I will check it |
-| --- | --- | --- | --- | --- |
-| Ricketts et al.<sup>1</sup> (primary) | Pathology review reassigned some tumors, so TCGA project membership is not a reliable subtype label. | **Adopted.** Labels come from Table S1, not project codes. | `download.py` · `map_labels()`, `classify_subtype()` | Label counts are compared with the published 488 / 274 / 81 and a warning is printed on mismatch; unmapped rows go to `exclusions.csv`. |
-| Ding T et al.<sup>2</sup> (TITAN) | Frozen slide-level foundation embeddings support linear classifiers without fine-tuning; TITAN was not pretrained on TCGA. | **Modified.** The proposal ran tiling → CONCH v1.5 → TITAN locally. I use the authors' published TCGA embeddings instead: same representation, no whole-slide processing. | `download.py` · `fetch_titan()`, `pool_titan()` | Image-only macro-F1 on held-out patients; file sha256 recorded in `provenance.json`. |
-| Lipkova et al.<sup>3</sup> (review) | Late fusion combines per-modality predictions and suits small cohorts with heterogeneous inputs. | **Adopted.** Logistic regression on stacked out-of-fold probabilities. | `train.py` · `train_and_predict()` | Fusion vs. best single modality on the same test patients; paired bootstrap interval still to add. |
-| Ding S et al.<sup>4</sup> (challenging evidence) | Dense co-attention between image and omics features outperforms simple fusion for subtype classification. | **Rejected for now.** With 800 patients and one vector per slide, I start with the simplest fusion and add complexity only if it fails to beat the single-modality baselines. | `train.py` · `train_and_predict()` | If fusion shows no gain with a confidence interval, test an intermediate-fusion model on the same split. |
-| Moradinasab et al.<sup>5</sup> (challenging evidence) | Multimodal models that assume complete data are unreliable when a modality is missing. | **Rejected for now, documented.** The cohort keeps only patients with both modalities; 141 excluded patients are logged for comparison. | `cohort.py` · `build_cohort()` → `availability.csv` | Compare included and excluded patients by subtype and site. |
-| Capstone guidance | Split by patient; fit learned preprocessing on training data only; pass test inputs without labels. | **Adopted.** | `train.py` · `run()`, `make_heads()` | One row per patient by construction; scaler and PCA are inside the pipelines. |
-| Capstone guidance | Show a plot and supporting evaluation before claiming a result. | **Adopted, partly.** One table and one graph per run; the planned secondary metrics are not implemented yet. | `train.py` · `evaluate()`, `save_outputs()` | See remaining work. |
+After setup:
 
-Madrigal et al.<sup>6</sup> describes gene-expression programs that distinguish RCC subtypes; it motivates the planned pathway-level RNA features and is not yet reflected in code.
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
 
-## Outputs and evaluation
+If an appropriate environment is already active, `python main.py` is equivalent; on macOS, the original `python3 main.py` entry point also works. No report-selection arguments are required.
 
-One execution of `python3 main.py` saves exactly one table and one graph, both from the same held-out predictions:
 
-| File | Contents |
+## First Capstone Milestone — Patent-Informed Pipeline Extension
+
+### 1. Research and Patent Rationale
+
+**Biological research question.** Does combining diagnostic H&E morphology with primary-tumor RNA expression improve patient-level classification of clear cell, papillary, and chromophobe RCC over the strongest single modality? The extension asks a related computational question: can disagreement or uncertainty concentrate classification errors into a limited review queue, reducing errors among accepted predictions?
+
+**Original capstone research paper.** Ricketts et al., *The Cancer Genome Atlas Comprehensive Molecular Characterization of Renal Cell Carcinoma*, published April 3, 2018, integrates molecular profiles across 843 RCC tumors and supplies reviewed histologic labels.[1] Its review reassigned 15 originally clear-cell tumors to chromophobe. This motivates using reviewed histology rather than project membership; it does not mean that model disagreement proves a reviewed label is wrong. Lipkova et al.'s multimodal integration review supports the late-fusion architecture used by the capstone.[5]
+
+**Challenging research paper.** Ding et al., *Multimodal Co-Attention Fusion Network With Online Data Augmentation for Cancer Subtype Classification* (MCFN; first published May 27, 2024), models interactions between pathology and omics using co-attention and augmentation.[6] It challenges the assumption that simple fusion fully captures complementary information. The present implementation uses frozen image vectors and simpler fusion, so its results are not a reproduction of MCFN. The original fusion advantage of only 0.001 macro-F1 also leaves the benefit of fusion unresolved.
+
+**Granted patent.** US12573033B2, *Systems and methods for processing electronic images using uncertainty estimation*, names Ran Godrich, Christopher Kanan, and Siqi Liu as inventors and Paige AI Inc. as assignee. Its priority date is January 12, 2022, and its grant date is March 10, 2026.[2] Granted claim 1 describes estimating whether a predetermined AI system will predict accurately, comparing certainty with a threshold, and recommending against using that system below threshold. The priority follows Ricketts but precedes MCFN; the later grant does not establish a post-MCFN invention.
+
+**Scientific rationale.** Aggregate F1 does not say which patients warrant review. The new branch preserves subtype prediction and adds an accept/refer decision based on image-RNA disagreement, fusion uncertainty, or their combination. Evaluating the resulting workload and retained error rate tests this decision directly. These calculated reliability proxies adapt the patent's threshold-based review concept; they do not reproduce its learned certainty estimator or independently establish diagnostic safety.
+
+#### How research evidence informed the implementation
+
+| Source | Contribution or challenging evidence | Implemented decision | Supporting evaluation or limitation |
+| --- | --- | --- | --- |
+| Ricketts et al.[1] | Histologic review reassigned some tumors, making project membership an unreliable subtype label. | Use Table S1 reviewed labels; preserve cohort origin as audit metadata. | Label counts and exclusions are logged; project codes are not predictors. |
+| Ding T et al., TITAN[3] | Published slide representations support classification using frozen features. | Download the authors' TCGA embeddings and average diagnostic slides per patient. | Evaluate the image-only classifier; record the feature-file hash in provenance. |
+| Lipkova et al.[5] | Late fusion combines predictions from heterogeneous modalities. | Fit logistic fusion on out-of-fold image and RNA probabilities. | Compare against each single modality on identical test patients; the original 0.001 macro-F1 difference does not establish a gain. |
+| Ding S et al., MCFN[6] | Co-attention and augmentation model interactions between pathology and omics. | Use simpler late fusion with the available patient vectors and cohort size. | The saved results evaluate this implementation, not a head-to-head reproduction of MCFN. |
+| Patent US12573033B2[2] | Estimate reliability and use a threshold to decide whether an AI prediction should be used. | Apply disagreement and entropy thresholds selected from calibration scores. | Compare risk and coverage using the same fusion predictions and a paired numerical table. |
+| Capstone evaluation guidance | Separate patients and fit learned preprocessing only within training partitions. | Use patient-level splits, in-pipeline scaling/PCA, out-of-fold stacking, and a separate threshold-calibration partition. | Test labels score the decisions; they do not set review thresholds. |
+
+Madrigal et al.[7] describes gene programs and alternative molecular annotations in RCC, providing biological context for caution when interpreting subtype disagreements. The implemented results use Ricketts labels throughout; disagreement alone does not establish a molecular reassignment or a mistaken reference diagnosis.
+
+#### Architecture changes from the original proposal
+
+The implementation replaces local tissue detection, tiling, CONCH v1.5, and TITAN encoding with the TITAN authors' published TCGA slide embeddings. The image preprocessing step averages diagnostic-slide vectors per patient. The proposed low-count gene filter became a fixed protein-coding annotation filter; scaling and PCA remain inside training folds. These changes retain real patient inputs while reducing local whole-slide computation and preventing data-dependent preprocessing before splitting.
+
+### 2. Updated Architecture and Implementation
+
+The complete execution starts with the input sources in **Data and access** above: published TITAN TCGA slide embeddings, GDC STAR-Counts RNA files selected by the included manifests, and Ricketts Table S1. No new dataset is required for the review branch.
+
+1. **Download or reuse inputs.** `main.py` checks for `data/processed/cohort.parquet`, `X_img.npy`, and `X_rna.npy`. If all three exist, it reuses them. Otherwise it downloads the manifest-selected RNA files and TITAN features and builds the cohort. GDC downloads use recorded checksums and are resumable; TITAN requires approved Hugging Face access.
+2. **Preprocess and align patients.** Keep diagnostic slides, average their vectors per patient, select one primary-tumor RNA sample by a fixed sorted rule, restrict genes to protein-coding annotations, and compute log2(TPM + 1). Join to reviewed labels and sort by patient ID so feature arrays and the cohort table align. Log exclusions and provenance under `data/processed/`.
+3. **Partition patients.** Use seed 42 and subtype-stratified splitting: 480 train, 160 threshold-calibration, and 160 test patients. All records from a patient stay together. The test partition matches the original Assignment 10 test partition.
+4. **Fit the original modeling components.** The image head is `StandardScaler` followed by class-balanced logistic regression. The RNA head adds PCA with 50 components between scaling and class-balanced logistic regression. Five-fold out-of-fold training probabilities feed a class-balanced logistic fusion head. Scaling, PCA, and stacking use only training patients; the fitted heads return class probabilities for calibration and test inputs.
+5. **Execute the new branch.** `PAT_review.py` turns those probabilities into review scores, sets quantile thresholds from calibration scores, and applies the thresholds to test scores. Calibration and test error labels do not determine thresholds.
+6. **Evaluate and generate outputs.** Compare the same fusion predictions with Ricketts test labels to count accepted/referred errors. One results DataFrame supplies the CSV and graph during the same execution. Original Assignment 10 output generation remains available through its separate command.
+
+```mermaid
+flowchart TD
+    A[main.py prepares or reuses the cohort] --> B[PAT_review.py splits patients 60 / 20 / 20]
+    B --> C[train.py fits image and RNA heads and OOF fusion on training patients]
+    C --> D[PAT_review.py computes calibration and test review scores]
+    D --> E[PAT_review.py sets thresholds from calibration scores]
+    E --> F[PAT_review.py applies thresholds to test scores]
+    F --> G[PAT_review.py evaluates against Ricketts test labels]
+    G --> H[One CSV and one risk coverage graph]
+```
+
+| File and function | Purpose, inputs, and outputs |
 | --- | --- |
-| `outputs/results.csv` | Macro-F1 and per-class F1 on the 160 held-out patients for the image, RNA and fusion models |
-| `outputs/results.png` | Grouped bar chart of the same table |
+| `main.py` | Prepares the three processed input files, reads optional arguments, then calls the review branch |
+| `rcc/data/download.py`, `rcc/data/cohort.py` | Download/check inputs and construct aligned patient-level features and reviewed labels |
+| `rcc/train.py` · `predict_probabilities()` | Fit scaling, RNA PCA(50), logistic-regression heads, and five-fold out-of-fold logistic fusion using training patients; return probabilities for calibration/test inputs |
+| **`rcc/PAT_review.py`** · `split_patients()` | Make disjoint, subtype-stratified training/calibration/test partitions with seed 42 |
+| **`rcc/PAT_review.py`** · `review_scores()` | Convert image/RNA/fusion probabilities into disagreement, uncertainty, and combined scores |
+| **`rcc/PAT_review.py`** · `evaluate_review()` | Set thresholds from calibration scores, apply accept/refer decisions, and return their numerical test results |
+| **`rcc/PAT_review.py`** · `save_report()` | Write the results CSV and the corresponding graph |
+| **`rcc/PAT_review.py`** · `run()` | Execute the new branch in the order above; called by `main.py` and the `review` CLI command |
 
-Everything else the pipeline writes (downloads in `data/raw/`, arrays and audit tables in `data/processed/`) is intermediate and not submitted.
+`PAT_` identifies the patent-informed implementation. Original Assignment 10 filenames remain intact. The test file `tests/PAT_test_review.py` checks the branch's score bounds, partition separation, threshold independence from test outcomes, undefined metrics, and paired outputs.
 
-The copies in this ZIP are from the run on my machine (macOS arm64, Python 3.14):
+#### New PAT files and execution order
 
-| model | macro-F1 | clear cell | papillary | chromophobe |
+Only one new production Python file implements the branch; the second PAT file contains its verification tests.
+
+| New file | Purpose | Inputs | Outputs | Execution order |
 | --- | --- | --- | --- | --- |
-| image | 0.944 | 0.962 | 0.961 | 0.909 |
-| rna | 0.919 | 0.931 | 0.891 | 0.933 |
-| fusion | 0.945 | 0.957 | 0.941 | 0.938 |
+| `rcc/PAT_review.py` | Orchestrate the review analysis and export its paired report | Aligned cohort/features from `data/processed/`; original model functions; `--score` and `--review-fraction` | `outputs/PAT_results.csv` and `outputs/PAT_results.png`; terminal operating-point summary | Called by `main.py` after cohort preparation, or by `python -m rcc review` on an already prepared cohort |
+| `tests/PAT_test_review.py` | Check score extremes, invalid probabilities, threshold independence from test outcomes, ties/undefined metrics, workload-grid uniqueness, disjoint reproducible splits, paired outputs, and CLI validation | Small controlled fixtures and branch functions; no additional patient dataset | Eight test outcomes; temporary report files removed after the test | Runs only through the explicit test command, independently of `main.py` |
 
-- **Metric:** macro-F1 (primary) weights the three subtypes equally, so the small chromophobe class is not hidden by the majority class.
-- **Reference evidence:** reviewed labels from Ricketts et al., withheld from model inputs.
-- **Comparators:** the image-only and RNA-only models, evaluated on the same patients as fusion.
-- **Uncertainty and limitations:** this is one 80/20 split with 160 test patients (16 chromophobe) and no confidence intervals. The fusion-vs-image difference of 0.001 macro-F1 is far inside the noise, so these numbers do **not** show that fusion helps. Repeat runs on one machine give identical files, but a re-run of the image model on Linux (Python 3.13, scikit-learn 1.9.1) gave macro-F1 0.934 instead of 0.944: one or two borderline test patients change class with the platform's numerics. Expect differences of about ±0.01 when reproducing.
+Inside `PAT_review.run()`, the order is **load and validate inputs → `split_patients()` → `train.predict_probabilities()` → `review_scores()` → `evaluate_review()` → `save_report()`**. The branch rejects duplicated patient IDs, inconsistent row counts, missing RCC classes, and non-Ricketts label provenance. The original Python filenames are retained.
 
-## Architecture revisions and remaining work
+#### Review scores and threshold evaluation
 
-**Flowchart changes since the proposal** (marked in orange on `flowchart.png`):
+The branch reserves **480 patients for training, 160 for threshold calibration, and 160 for testing**. The seed-42 test partition matches the original Assignment 10 test partition; reserving calibration patients reduces model training from 640 to 480. Thresholds depend only on calibration scores, not calibration or test error labels. All plotted gates use the same fusion test predictions.
 
-1. Tissue detection, tiling, CONCH v1.5 and the TITAN slide encoder were replaced by the TCGA slide embeddings published by the TITAN authors, averaged per patient.
-2. "Drop low-count genes" became a protein-coding annotation filter, which does not depend on the data and is safe to apply before splitting.
+- **`jsd`:** base-2 Jensen-Shannon divergence between image and RNA probability distributions, from 0 to 1.
+- **`entropy`:** fusion probability entropy divided by log2(3), from 0 to 1.
+- **`combined`:** the equal-weight mean of divergence and normalized entropy.
 
-**Implemented:** download with manifests and checksums, cohort assembly with exclusion log and provenance, patient-level stratified split, image and RNA classifiers, late fusion on out-of-fold probabilities, macro-F1 and per-class F1, one table and one graph.
+Larger scores favor referral. For a range of target review fractions, calibration quantiles set thresholds; test cases are referred when their score is strictly above the threshold. Ties are accepted. Actual test workload can differ from its calibration target. Circles mark the operating point targeting 20% calibration referral by default.
 
-**Unfinished branches** (dashed on the flowchart):
+Here calibration means selecting referral thresholds from the score distribution. It does not calibrate predicted probabilities to empirical correctness or train a diagnostic error predictor.
 
-- Cross-modal disagreement score to flag cases for pathologist review.
-- Majority-class baseline; per-class precision, recall, average precision and ROC-AUC; confusion matrices.
-- Paired patient-bootstrap 95% confidence interval for fusion vs. the best single modality.
-- Persisted split file and a site-held-out sensitivity analysis.
-- Clinical variables (age, sex) and pathway-level RNA features.
+The graph plots **coverage** (accepted patients / all test patients) against **retained error rate** (errors among accepted patients / accepted patients). The dashed line shows error rate with no referral. Lower retained risk at comparable coverage is better review prioritization. The table supplies all counts plus **error capture** (referred errors / all test errors) and **review yield** (referred errors / referred patients). Blank metrics have zero denominators; when every patient is referred, retained risk is undefined and is omitted from the curve rather than shown as zero. Threshold endpoints `inf` and `-inf` mean accept all and refer all, respectively.
 
-`docs/make_flowchart.py` in the repository regenerates the flowchart as branches are completed.
+### 3. Explicit Explanation of the New Graph and Table
 
-## Three principles
+#### Graph explanation
 
-- Write the least code that works.
-- Reproduce bugs with a failing test, then verify the fix.
-- Show a relevant plot and supporting evaluation before claiming a result.
+The new graph is `outputs/PAT_results.png`, titled **RCC review gate: held-out fusion predictions (n = 160)** in the saved run.
+
+- **Horizontal axis:** *Accepted test patients (coverage)*, displayed as a percentage. Coverage is the number accepted divided by all 160 test patients.
+- **Vertical axis:** *Error rate among accepted patients*, displayed as a percentage. This is retained risk, with accepted errors divided by accepted patients.
+- **Curves:** *Image-RNA disagreement*, *Fusion uncertainty*, and *Combined*, corresponding to `jsd`, `entropy`, and `combined` in the CSV. All use the same fusion predictions and reference labels.
+- **Dashed line:** the full test cohort's no-review error rate, 6/160 = 3.75%.
+- **Black-edged circles:** the threshold selected for the default 20% calibration referral target. These are not necessarily 80% test coverage because the test score distribution differs.
+
+For the combined gate, the marked point is **75.625% coverage and 0.8264% retained error**: 121 patients are accepted with one error, and 39 are referred, capturing five of six errors. This demonstrates error concentration into a review queue in the evaluated cohort. It does not establish corrected diagnoses, subtype reclassification, or improved outcomes for patients.
+
+![Patent-informed RCC review performance](outputs/PAT_results.png)
+
+#### Results table explanation
+
+`outputs/PAT_results.csv` contains **63 rows and 17 columns** in the default run: three scores, each evaluated at 21 calibration review targets from 0 to 1 in increments of 0.05. A custom target outside this grid adds one row per selected score. Each row represents one score/threshold decision rule, not one patient. Fractions are stored from 0 to 1; graph percentages multiply them by 100.
+
+| CSV column or columns | Numerical meaning |
+| --- | --- |
+| `score` | `jsd`, `entropy`, or `combined`; identifies the reliability proxy |
+| `target_review_fraction` | Desired referral fraction in the calibration partition; 0.20 is the default highlighted target |
+| `selected_operating_point` | Boolean identifying the row highlighted on each curve |
+| `threshold` | Calibration quantile cutoff for that score; test scores strictly above it are referred. `inf` accepts all; `-inf` refers all. |
+| `calibration_review_fraction` | Actual calibration fraction above the cutoff; ties and finite sample size can make it differ from the target |
+| `n_test` | Number of evaluated test patients, 160 in the saved run |
+| `n_accepted`, `n_referred` | Test-patient counts for the two decisions; their sum equals `n_test` |
+| `n_accepted_errors`, `n_referred_errors` | Errors against Ricketts labels in the accepted and referred groups; their sum equals six in this run |
+| `coverage` | `n_accepted / n_test` |
+| `retained_error_rate` | `n_accepted_errors / n_accepted` |
+| `error_capture` | `n_referred_errors / (n_accepted_errors + n_referred_errors)` |
+| `review_yield` | `n_referred_errors / n_referred` |
+| `n_train`, `n_calibration`, `seed` | Reproduction metadata: 480 training patients, 160 calibration patients, and seed 42 |
+
+A specific finding is the selected combined row: `threshold = 0.0627284059717`, `calibration_review_fraction = 0.19375`, `n_referred = 39`, `coverage = 0.75625`, and `error_capture = 0.833333333333`. Thus the target was 20%, actual calibration referral was 19.375% (31/160), actual test referral was 24.375% (39/160), and 83.33% of the test errors were sent for review. Its review yield is 5/39 = 12.82%; the other referred patients were correctly classified against the reference label. Blank values indicate undefined ratios, not zero performance.
+
+#### Connection between inputs and both outputs
+
+The same aligned patient features produce calibration and test probability vectors in one call to `train.predict_probabilities()`. `review_scores()` computes each score on those vectors. `evaluate_review()` chooses thresholds from the calibration portion and counts the consequences on the test portion using the withheld Ricketts labels. `save_report()` writes that results DataFrame to the CSV and draws the graph from its `coverage`, `retained_error_rate`, `score`, and `selected_operating_point` fields. The dashed baseline also comes from the table's accept-all counts. No separate model run or patient cohort supplies the figure. Undefined retained-risk rows at zero coverage are omitted from the graph rather than plotted as zero error.
+
+#### Saved operating-point results and interpretation
+
+The saved `outputs/PAT_results.csv` and `outputs/PAT_results.png` come from the same seed-42 execution on the real cohort. At the operating point targeting 20% calibration referral:
+
+| Review score | Referred test patients | Accepted test patients | Errors among accepted | Retained error rate | Errors captured for review |
+| --- | --- | --- | --- | --- | --- |
+| Image-RNA disagreement | 40 / 160 | 120 / 160 | 1 | 0.83% | 5 / 6 |
+| Fusion uncertainty | 43 / 160 | 117 / 160 | 1 | 0.85% | 5 / 6 |
+| Combined | 39 / 160 | 121 / 160 | 1 | 0.83% | 5 / 6 |
+
+Without referral, this fusion model made 6 errors among 160 test patients (3.75%). The combined gate referred 39 patients (24.38%) and left 1 error among the 121 accepted patients (0.83%). The actual referral fraction differs from the 20% calibration target because score distributions differ between calibration and test patients.
+
+All three scores captured five of the six errors at their marked operating points. The combined score referred the fewest patients of these three points, but this single split and six errors do not establish its superiority. The underlying classifier still made six errors; referral identifies cases for additional review rather than correcting their predictions. The baseline for this comparison is the same 480-training-patient fusion model with no referral.
+
+### 4. Scientific Limitations and Reproducibility
+
+**What the extension demonstrates.** The implemented branch makes reproducible threshold-based accept/refer decisions and quantifies their workload/error tradeoff on real RCC patients. The saved combined operating point captures 5/6 errors while accepting 121/160 patients, supporting the feasibility of review prioritization on this split. All three scores capture the same five errors at their highlighted points, so the evidence does not establish that the combined score is superior.
+
+**What it cannot establish.** This is a single exploratory split with only six errors and no confidence intervals. Its test partition was already inspected in the original capstone. It does not establish external generalization, clinical safety, improved patient outcomes, correction of referred predictions, or that a disputed label is wrong. The classifier still makes six errors. This analysis estimates referral performance conditional on Ricketts labels; it does not independently adjudicate them.
+
+The complete-case TCGA cohort excludes patients missing required inputs. Chromophobe is the smallest class, and aggregate coverage can conceal disproportionate referral of one subtype. Tissue source site is not a complete measure of scanner/RNA batch, and matching by patient does not ensure the slide and RNA represent the same tissue region. Both modalities can agree confidently on an incorrect prediction. The 480-patient training set in the review branch differs from the original 640-patient model, so retained error rates cannot be treated as direct improvements in the original F1 scores.
+
+**Validation needed to establish improvement.** Evidence beyond this descriptive result would require patient-level resampling with uncertainty intervals, repeated or nested evaluation, site/subtype checks, and an independent external cohort with a decision rule fixed before testing. Expert adjudication and a prospective assessment of review workload and clinical consequences would be needed to support clinical use. These validation results are not part of the current implementation; the present conclusion is limited to exploratory review prioritization.
+
+#### Dependencies and input prerequisites
+
+Use **Python 3.14** and the exact direct dependencies in [requirements.txt](requirements.txt). The runtime uses CPU-based classifiers and published frozen embeddings; local foundation-model inference and a GPU are not required.
+
+| Dependency | Pinned version | Role |
+| --- | --- | --- |
+| NumPy | 2.5.2 | Feature arrays, entropy, quantiles, and review scores |
+| pandas | 3.0.5 | Cohort and results tables |
+| scikit-learn | 1.9.0 | Stratified splits, preprocessing, PCA, and classifiers |
+| Matplotlib | 3.11.1 | Review-performance graph |
+| seaborn | 0.13.2 | Original classifier graph |
+| pyarrow | 26.0.1 | Reading/writing the Parquet cohort |
+| openpyxl | 3.1.5 | Reading Ricketts Table S1 |
+| requests | 2.34.2 | GDC downloads |
+| huggingface_hub | 2.4.0 | TITAN download and `hf` authentication |
+| tqdm | 4.70.1 | Download progress |
+
+The instructor needs the extracted project directory, its `data/manifests/` files, and the included `data/raw/labels/mmc2.xlsx`. Internet access and Hugging Face approval are needed when downloading the raw inputs. GDC inputs are open access; no GDC account is needed. Do not substitute project-code labels: the review branch requires Ricketts provenance.
+
+All commands below use relative paths. Open the terminal in the parent directory containing the extracted `cancer-detection` folder. If already in the project root, omit the first directory-change command. Install Python 3.14 first; Windows commands assume its `py` launcher is available. Complete the TITAN access steps under **Data and access** before authenticating with a read token. The commands call the virtual environment directly, so activation is not required.
+
+
+#### Output and data reproducibility
+
+Each default execution generates **one new graph** (`outputs/PAT_results.png`) and **one new numerical table** (`outputs/PAT_results.csv`) from the same calculation. Re-running replaces those files. Existing `outputs/results.csv` and `outputs/results.png` are preserved and are generated only by the original classifier command. Raw files and processed arrays under `data/` are intermediate inputs, not additional branch reports.
+
+On first execution, `main.py` downloads manifest-selected raw files and builds the processed cohort if its three required processed files are absent. When those files exist, it reuses them. The code uses the repository-relative data directory by default. `data/processed/provenance.json` records source release, feature-file hash, cohort hash, seed, and class counts; `availability.csv` records inclusion/exclusion decisions. Checksums and fixed sample-selection rules help preserve input identity.
+
+The saved outputs were verified on macOS arm64 with Python 3.14 and the pinned direct dependencies. The original baseline report was also rerun with unchanged displayed F1 results, and all eight branch tests passed. **Windows commands are documented but were not executed in this session.** BLAS/platform differences and unpinned transitive dependencies can affect borderline predictions; fixed seeds do not guarantee identical numerical results across operating systems. Preserve the environment and input provenance when comparing runs. The earlier Linux observation is retained in the original results analysis below.
+
+#### macOS setup and execution(same instructions as the top of the README)
+
+```bash
+cd cancer-detection
+python3.14 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python -m pip check
+./.venv/bin/hf auth login
+./.venv/bin/python main.py
+```
+
+After setup, run the following from the project root:
+
+```bash
+./.venv/bin/python main.py
+```
+
+#### Windows setup and execution in PowerShell
+
+```powershell
+Set-Location .\cancer-detection
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\hf.exe auth login
+.\.venv\Scripts\python.exe main.py
+```
+
+After setup:
+
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+
+If an appropriate environment is already active, `python main.py` is equivalent; on macOS, the original `python3 main.py` entry point also works. No report-selection arguments are required.
+
+#### Verification commands
+
+These optional tests do not need raw patient inputs and do not replace the report generation command. They use controlled fixtures and temporary outputs; the submitted graph/table use real TCGA patients.
+
+macOS:
+
+```bash
+./.venv/bin/python -m unittest discover -s tests -p 'PAT_test_*.py' -v
+./.venv/bin/python main.py --help
+```
+
+Windows PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "PAT_test_*.py" -v
+.\.venv\Scripts\python.exe main.py --help
+```
+
+
+#### Optional CLI and original classifier command
+
+The examples below use the macOS environment path. On Windows, replace `./.venv/bin/python` with `.\.venv\Scripts\python.exe` and keep the arguments unchanged.
+
+The default requires no arguments. Optional controls affect only the scores plotted and the highlighted operating point:
+
+```bash
+./.venv/bin/python main.py --score jsd
+./.venv/bin/python main.py --score combined --review-fraction 0.10
+./.venv/bin/python main.py --help
+```
+
+`--score` accepts `all` (default), `jsd`, `entropy`, or `combined`. `--review-fraction` must lie strictly between 0 and 1; its default is `0.20`. Each invocation writes one graph and its corresponding table.
+
+For an already prepared cohort, the package command is equivalent:
+
+```bash
+./.venv/bin/python -m rcc review --score all --review-fraction 0.20
+```
+
+The original Assignment 10 classifier report remains executable:
+
+```bash
+./.venv/bin/python -m rcc run
+```
+
+That command uses the original 80/20 split and writes `outputs/results.csv` and `outputs/results.png` with macro-F1 and per-class F1 for image, RNA, and fusion. It is a separate execution from the review report.
+
+## Original Assignment 10 results and analysis
+
+The original report is preserved in `outputs/results.csv` and `outputs/results.png`. It uses **640 training patients and 160 test patients**, with subtype-stratified splitting and seed 42. The reference labels are Ricketts' reviewed histology, withheld from model inputs. Image-only, RNA-only, and fusion models are evaluated on the same test patients.
+
+| Model | Macro-F1 | Clear cell F1 | Papillary F1 | Chromophobe F1 |
+| --- | --- | --- | --- | --- |
+| Image | 0.944 | 0.962 | 0.961 | 0.909 |
+| RNA | 0.919 | 0.931 | 0.891 | 0.933 |
+| Fusion | 0.945 | 0.957 | 0.941 | 0.938 |
+
+Macro-F1 weights the three subtype-specific F1 scores equally, so the smaller chromophobe class is not hidden by clear cell prevalence. Fusion's macro-F1 exceeds image-only by just **0.001**. These results do **not** establish that fusion improves classification: they come from one split, with 16 chromophobe test patients and no confidence intervals. Fusion's chromophobe F1 is higher in this run, while its clear cell and papillary F1 scores are lower than the image model's.
+
+Repeat runs on the original macOS arm64/Python 3.14 environment produced identical files. A previously reported Linux reproduction using Python 3.13 and scikit-learn 1.9.1 gave image macro-F1 0.934 rather than 0.944. Numerical differences can change a small number of borderline predictions; the approximately 0.01 observed difference is a reproducibility observation, not a confidence interval.
+
+The review branch retains the original test partition but reserves 160 development patients for threshold calibration, leaving 480 for fitting. Consequently, the saved review curves measure referral performance for a separately fitted fusion model. They should not be interpreted as a direct improvement over the original 640-training-patient model's F1 scores. The cohort is retrospective and complete-case; missing modalities, collection-site variation, specimen correspondence, and the pathology-derived reference labels limit both analyses.
 
 ## References
 
-1. Ricketts CJ, De Cubas AA, Fan H, et al. The Cancer Genome Atlas comprehensive molecular characterization of renal cell carcinoma. *Cell Rep*. 2018;23(1):313-326.e5. doi:[10.1016/j.celrep.2018.03.075](https://doi.org/10.1016/j.celrep.2018.03.075)
-2. Ding T, Wagner SJ, Song AH, et al. A multimodal whole-slide foundation model for pathology. *Nat Med*. Published online 2025. doi:[10.1038/s41591-025-03982-3](https://doi.org/10.1038/s41591-025-03982-3)
-3. Lipkova J, Chen RJ, Chen B, et al. Artificial intelligence for multimodal data integration in oncology. *Cancer Cell*. 2022;40(10):1095-1110. doi:[10.1016/j.ccell.2022.09.012](https://doi.org/10.1016/j.ccell.2022.09.012)
-4. Ding S, Li J, Wang J, Ying S, Shi J. Multimodal co-attention fusion network with online data augmentation for cancer subtype classification. *IEEE Trans Med Imaging*. 2024;43(11):3977-3989. doi:[10.1109/TMI.2024.3405535](https://doi.org/10.1109/TMI.2024.3405535)
-5. Moradinasab N, Sengupta S, Liu J, Syed S, Brown DE. Towards robust multimodal representation: a unified approach with adaptive experts and alignment. *arXiv*. Preprint posted online March 12, 2025. doi:[10.48550/arXiv.2503.09498](https://doi.org/10.48550/arXiv.2503.09498)
-6. Madrigal A, Kim M, Mehrjoo Z, et al. Single-cell gene programs define subtype identity and metastatic trajectories in renal cell carcinoma. *medRxiv*. Preprint posted online July 16, 2026. doi:[10.64898/2026.07.14.26357682](https://doi.org/10.64898/2026.07.14.26357682)
-7. National Cancer Institute. Genomic Data Commons Data Portal. Data Release 46.0. Accessed November 12, 2026. https://portal.gdc.cancer.gov/
+1. Ricketts CJ, De Cubas AA, Fan H, et al. The Cancer Genome Atlas comprehensive molecular characterization of renal cell carcinoma. *Cell Rep*. 2018;23(1):313-326.e5. doi:10.1016/j.celrep.2018.03.075
+2. Godrich R, Kanan C, Liu S, inventors; Paige AI Inc, assignee. Systems and methods for processing electronic images using uncertainty estimation. US patent 12,573,033 B2. Issued March 10, 2026. `https://patents.google.com/patent/US12573033B2/en`
+3. Ding T, Wagner SJ, Song AH, et al. A multimodal whole-slide foundation model for pathology. *Nat Med*. Published online 2025. doi:10.1038/s41591-025-03982-3
+4. National Cancer Institute. Genomic Data Commons Data Portal. Data Release 46.0. Accessed November 12, 2026. `https://portal.gdc.cancer.gov/`
+5. Lipkova J, Chen RJ, Chen B, et al. Artificial intelligence for multimodal data integration in oncology. *Cancer Cell*. 2022;40(10):1095-1110. doi:10.1016/j.ccell.2022.09.012
+6. Ding S, Li J, Wang J, Ying S, Shi J. Multimodal co-attention fusion network with online data augmentation for cancer subtype classification. *IEEE Trans Med Imaging*. 2024;43(11):3977-3989. doi:10.1109/TMI.2024.3405535
+
+8. Madrigal A, Kim M, Mehrjoo Z, et al. Single-cell gene programs define subtype identity and metastatic trajectories in renal cell carcinoma. Preprint. Posted online July 16, 2026. *medRxiv*. doi:10.64898/2026.07.14.26357682

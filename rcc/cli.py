@@ -47,6 +47,12 @@ def cmd_run(args):
     run()
 
 
+def cmd_review(args):
+    from rcc.PAT_review import run
+
+    run(score=args.score, review_fraction=args.review_fraction)
+
+
 def main(argv=None):
     ### top-level subparser
     p = argparse.ArgumentParser(prog="rcc", description=f"Data root: {C.DATA}")
@@ -79,6 +85,12 @@ def main(argv=None):
         "run", help="train heads, save outputs/results.csv and results.png"
     )
     r.set_defaults(func=cmd_run)
+
+    from rcc.PAT_review import add_arguments
+
+    review = sub.add_parser("review", help="save one review-performance graph and its numerical table")
+    add_arguments(review)
+    review.set_defaults(func=cmd_review)
 
     args = p.parse_args(argv)
     args.func(args)
