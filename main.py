@@ -1,6 +1,6 @@
 """Run the whole pipeline from raw inputs to saved results. Run: python3 main.py
 
-    download  ->  cohort  ->  train, calibrate review thresholds, evaluate
+    download -> cohort -> PAT report (default) or economic referral report
 
 Each stage lives in the `rcc` package; this file only connects them. Downloads are
 resumable, and the download and cohort stages are skipped once data/processed/ exists.
@@ -29,15 +29,29 @@ def download():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Run the RCC patent-informed review report")
-    add_arguments(parser)
+    branch_parser = argparse.ArgumentParser(add_help=False)
+    branch_parser.add_argument("--branch", choices=["pat", "economic"], default="pat",
+                               help="report to execute; existing PAT behavior is the default")
+    branch, _ = branch_parser.parse_known_args(argv)
+    parser = argparse.ArgumentParser(parents=[branch_parser], description="Run an RCC review report")
+    if branch.branch == "economic":
+        from rcc.eco_referral import add_arguments as add_economic_arguments
+
+        add_economic_arguments(parser)
+    else:
+        add_arguments(parser)
     args = parser.parse_args(argv)
     if all((C.PROCESSED / name).exists() for name in PROCESSED_FILES):
         print(f"Using existing cohort in {C.PROCESSED}")
     else:
         download()
         build_cohort(labels="ricketts")
-    run(score=args.score, review_fraction=args.review_fraction)
+    if args.branch == "economic":
+        from rcc.eco_referral import run_from_args
+
+        run_from_args(args)
+    else:
+        run(score=args.score, review_fraction=args.review_fraction)
 
 
 if __name__ == "__main__":

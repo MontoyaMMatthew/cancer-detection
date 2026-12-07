@@ -53,6 +53,12 @@ def cmd_review(args):
     run(score=args.score, review_fraction=args.review_fraction)
 
 
+def cmd_economic(args):
+    from rcc.eco_referral import run_from_args
+
+    run_from_args(args)
+
+
 def main(argv=None):
     ### top-level subparser
     p = argparse.ArgumentParser(prog="rcc", description=f"Data root: {C.DATA}")
@@ -91,6 +97,12 @@ def main(argv=None):
     review = sub.add_parser("review", help="save one review-performance graph and its numerical table")
     add_arguments(review)
     review.set_defaults(func=cmd_review)
+
+    from rcc.eco_referral import add_arguments as add_economic_arguments
+
+    economic = sub.add_parser("economic", help="save one economic graph and its numerical table")
+    add_economic_arguments(economic)
+    economic.set_defaults(func=cmd_economic)
 
     args = p.parse_args(argv)
     args.func(args)
